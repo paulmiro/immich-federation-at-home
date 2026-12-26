@@ -30,7 +30,9 @@ use uuid::Uuid;
 
 use crate::cache::ContentHashCache;
 use crate::immich::dto;
-use crate::immich::export::{DownloadOutcome, ExportClient, ExportError, SourceAsset};
+use crate::immich::export::{
+    DownloadOutcome, ExportClient, ExportError, ExportSource, SourceAsset,
+};
 use crate::immich::import::{BulkUploadCheckOutcome, ImportClient, UploadRequest};
 use crate::retry::{self, RetryPolicy};
 use crate::{debug, error, format_error_chain, format_error_chain_dyn, info, warn};
@@ -78,11 +80,11 @@ pub struct RunSummary {
 /// (`PLAN.md` §9's scheduler, a later step, holds one of these and calls
 /// [`SyncContext::run_once`] repeatedly).
 pub struct SyncContext {
-    export: ExportClient,
+    /// Where the assets come from: the export instance's API (with the album id from
+    /// `shared_link_me().album.id` at startup, what E4 pages through every run), or an
+    /// immich-public-proxy in front of it.
+    export: ExportSource,
     import: ImportClient,
-    /// The export album's own id (from `shared_link_me().album.id` at startup) — what E4
-    /// pages through every run.
-    export_album_id: Uuid,
     /// The resolved `IMPORT_ALBUM` target — what I6 adds to every run.
     import_album_id: Uuid,
     /// The export API base URL (`share_url::parse_share_url`'s first return value), used
@@ -155,10 +157,43 @@ impl SyncContext {
         tmp_dir: Option<PathBuf>,
         tag_ids: Vec<Uuid>,
     ) -> Self {
+        Self::from_source(
+            ExportSource::Immich {
+                client: export,
+                album_id: export_album_id,
+            },
+            import,
+            import_album_id,
+            export_instance,
+            concurrency,
+            transfer_timeout,
+            download_retry_policy,
+            cache,
+            transfers,
+            tmp_dir,
+            tag_ids,
+        )
+    }
+
+    /// [`Self::new`] for any [`ExportSource`] — the immich-public-proxy path in
+    /// `startup::run_startup` builds one of these directly.
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_source(
+        export: ExportSource,
+        import: ImportClient,
+        import_album_id: Uuid,
+        export_instance: String,
+        concurrency: u32,
+        transfer_timeout: Duration,
+        download_retry_policy: RetryPolicy,
+        cache: Arc<ContentHashCache>,
+        transfers: Arc<Semaphore>,
+        tmp_dir: Option<PathBuf>,
+        tag_ids: Vec<Uuid>,
+    ) -> Self {
         Self {
             export,
             import,
-            export_album_id,
             import_album_id,
             export_instance,
             concurrency: usize::try_from(concurrency).unwrap_or(usize::MAX).max(1),
@@ -180,14 +215,16 @@ impl SyncContext {
     pub async fn run_once(&self) -> anyhow::Result<RunSummary> {
         let start = Instant::now();
         info!(
-            "sync run starting export_album_id={} import_album_id={} concurrency={}",
-            self.export_album_id, self.import_album_id, self.concurrency
+            "sync run starting {} import_album_id={} concurrency={}",
+            self.export.describe(),
+            self.import_album_id,
+            self.concurrency
         );
 
         // ---- 1. list ---------------------------------------------------------------
         let source_assets = self
             .export
-            .list_album_assets(self.export_album_id)
+            .list_assets()
             .await
             .context("failed to list the export album's assets")?;
         let source_count = source_assets.len();
@@ -378,7 +415,7 @@ impl SyncContext {
                 continue;
             }
 
-            if !asset.checksum_is_path_hash() {
+            if !asset.content_hash_unknown() {
                 let checksum = asset.checksum.clone();
                 check_candidates.push(CheckCandidate { asset, checksum });
                 continue;
@@ -711,7 +748,7 @@ impl SyncContext {
                 asset.modified,
                 download_outcome.checksum_sha1_base64.clone(),
             );
-        } else if asset.checksum_is_path_hash() {
+        } else if asset.content_hash_unknown() {
             self.cache.insert(
                 &self.export_instance,
                 asset.checksum.clone(),
@@ -756,7 +793,10 @@ impl SyncContext {
     ) -> TransferOutcome {
         let upload_request = UploadRequest {
             file_path: temp_path.as_ref(),
-            filename: &asset.filename,
+            filename: download_outcome
+                .filename
+                .as_deref()
+                .unwrap_or(&asset.filename),
             file_created_at: asset.created,
             file_modified_at: asset.modified,
             duration_ms: asset.duration,
@@ -889,7 +929,7 @@ impl SyncContext {
                         asset_id: asset.id,
                         source,
                     })?;
-            self.export.download_original(asset.id, &mut file).await
+            self.export.download(asset, &mut file).await
         })
         .await
     }

@@ -19,6 +19,28 @@ A password is optional, you can pass it as `EXPORT_ALBUM_PASSWORD`.
 Copy the link (either the `/share/<key>` or the short `/s/<slug>` form) into `EXPORT_ALBUM_URL`.
 If the link has an expiry, the program warns when it's within 7 days and stops working once it passes.
 
+### Shares served through immich-public-proxy
+
+If the link points at an [immich-public-proxy](https://github.com/alangrainger/immich-public-proxy)
+(IPP) instead of Immich itself, just use it as `EXPORT_ALBUM_URL` — it is detected
+automatically (when `<link origin>/api` isn't an Immich API, the share page is read as an IPP
+gallery instead). Both `/share/<key>` and `/s/<slug>` links work, as does a password.
+
+IPP only serves the share's pages, so a few things differ:
+
+* **Downloads must be allowed** on the Immich share link, as above, and the IPP operator must
+  leave `ipp.maxDownloadQuality` at its default `original` — otherwise IPP hands out previews,
+  which would be imported in place of the originals.
+* **No checksums**: every asset is downloaded once to learn what it is, and the cache
+  (`CACHE_DIR`) remembers it from then on. **Without a persistent cache, every run downloads
+  the whole album again.** The first run always downloads everything, even assets you already have.
+* **Filenames** are whatever IPP names its downloads (`ipp.downloadedFilename`; by default an
+  anonymous `a3f9c2e1_001.jpg`), not the originals. Dates and other EXIF data are unaffected.
+* **An album holding exactly one photo** can't be read: IPP serves that photo itself instead of
+  a gallery page. The job fails until the album holds a second item.
+* No version, expiry or album-name checks are possible; edits on the export side are not
+  detected (the first imported render is kept).
+
 On the **import** instance, create the target album (it is **not** created for you) and an API key (Account Settings → API Keys) with these permissions:
 - `asset.upload`
 - `album.read` 
@@ -205,7 +227,7 @@ level as a default for every job:
 
 | Variable                | Default | Meaning                                                                                 |
 | ----------------------- | ------- | ---------------------------------------------------------------------------------------- |
-| `EXPORT_ALBUM_URL`      | -       | Share link for the album to mirror. Sub-path deployments and trailing slashes are fine. Also `_file`/`_env` in a config file. |
+| `EXPORT_ALBUM_URL`      | -       | Share link for the album to mirror, from Immich or from [immich-public-proxy](#shares-served-through-immich-public-proxy). Sub-path deployments and trailing slashes are fine. Also `_file`/`_env` in a config file. |
 | `EXPORT_ALBUM_PASSWORD` | unset   | Password for the share link, if it has one.                                             |
 | `IMPORT_SERVER_URL`     | -       | Your own instance, e.g. `https://immich.example.com`. A trailing `/` or `/api` is fine. Also `_file`/`_env` in a config file. |
 | `IMPORT_API_KEY`        | -       | API key for the import instance; see [Setup](#setup).                                   |
@@ -339,6 +361,11 @@ second copy.
 * **Startup names the export server's version.** It is older than v3.0.3. The only fix is
   upgrading the server (which you really should be doing anyways).
 * **A `401` at startup.** Wrong `EXPORT_ALBUM_PASSWORD`.
+* **`export_album_url is served by immich-public-proxy`** followed by a reason: the link is
+  an IPP share, and the reason (password, single-item album, …) says what to fix. See
+  [Shares served through immich-public-proxy](#shares-served-through-immich-public-proxy).
+* **`… does not look like an immich-public-proxy share either`.** Neither an Immich API nor an
+  IPP gallery answered at that link: check the URL, and whether the link is still valid.
 * **The share link expired.** Ask its owner for a new one and update `EXPORT_ALBUM_URL`.
 * **An asset is skipped as `unsupported format`.** Your instance rejected it on upload; it won't be retried.
 * **`CACHE_DIR` can't be created or written.** A permissions problem, fatal on purpose.

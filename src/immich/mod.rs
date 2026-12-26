@@ -11,6 +11,7 @@
 pub mod dto;
 pub mod export;
 pub mod import;
+pub mod proxy;
 
 use std::fmt;
 use std::time::{Duration, Instant};

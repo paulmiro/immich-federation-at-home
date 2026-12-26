@@ -32,8 +32,9 @@ use uuid::Uuid;
 
 use crate::cache::ContentHashCache;
 use crate::config::Job;
-use crate::immich::export::{ExportClient, ExportError, LoginOutcome};
+use crate::immich::export::{ExportClient, ExportError, ExportSource, LoginOutcome};
 use crate::immich::import::ImportClient;
+use crate::immich::proxy::ProxyClient;
 use crate::immich::{Version, dto};
 use crate::retry::RetryPolicy;
 use crate::sync::SyncContext;
@@ -275,12 +276,15 @@ async fn resolve_tags(import: &ImportClient, tags: &[String]) -> anyhow::Result<
 /// [`cache_summary`] instead of being repeated in every job's summary.
 #[derive(Debug, Clone)]
 pub struct StartupSummary {
-    pub export_version: Version,
+    /// `None` when the share is served by immich-public-proxy, which hides the export
+    /// instance's version (as it does the link's id and expiry, and the album's name).
+    pub export_version: Option<Version>,
     pub import_version: Version,
-    pub share_link_id: Uuid,
+    pub share_link_id: Option<Uuid>,
+    /// `ALBUM`/`INDIVIDUAL` from the Immich API, or `immich-public-proxy`.
     pub share_link_type: &'static str,
     pub share_link_expires_at: Option<DateTime<Utc>>,
-    pub source_album_name: String,
+    pub source_album_name: Option<String>,
     pub source_asset_count: u64,
     pub target_album_name: String,
     pub target_album_id: Uuid,
@@ -306,9 +310,15 @@ impl StartupSummary {
     /// Logged from inside a `log::with_job` scope (`job.rs`), so it carries `job=<name>`
     /// like every other line that job produces.
     pub fn log(&self) {
-        let expires_at = self
-            .share_link_expires_at
-            .map_or_else(|| "never".to_owned(), |t| t.to_rfc3339());
+        let unknown = || "unknown".to_owned();
+        let expires_at = match (self.share_link_expires_at, self.export_version) {
+            (Some(t), _) => t.to_rfc3339(),
+            (None, Some(_)) => "never".to_owned(),
+            (None, None) => unknown(),
+        };
+        let export_version = self.export_version.map_or_else(unknown, |v| v.to_string());
+        let share_link_id = self.share_link_id.map_or_else(unknown, |id| id.to_string());
+        let source_album_name = self.source_album_name.as_deref().unwrap_or("unknown");
         info!(
             // Field labels use the same export/import vocabulary as the environment
             // variables an operator configured, so a log line and the config it came from
@@ -318,11 +328,11 @@ impl StartupSummary {
              share_link_type={} share_link_expires_at={expires_at} export_album={:?} \
              export_asset_count={} import_album={:?} import_album_id={} interval={} \
              concurrency={} tags={:?}",
-            self.export_version,
+            export_version,
             self.import_version,
-            self.share_link_id,
+            share_link_id,
             self.share_link_type,
-            self.source_album_name,
+            source_album_name,
             self.source_asset_count,
             self.target_album_name,
             self.target_album_id,
@@ -360,6 +370,9 @@ pub struct StartupOutcome {
 /// `run_startup` call for its job, rather than this function building its own or reaching
 /// into a config type that doesn't exist per job. Only `interval` and the two timeouts come
 /// from `job` itself.
+// The immich-public-proxy fallback in step 4 pushes this just past clippy's line limit;
+// splitting the step sequence across functions would only make it harder to follow.
+#[allow(clippy::too_many_lines)]
 pub async fn run_startup(
     job: &Job,
     cache: Arc<ContentHashCache>,
@@ -377,19 +390,54 @@ pub async fn run_startup(
 
     let retry_policy = RetryPolicy::default();
     let export = ExportClient::new(
-        export_api_base,
-        share_ref,
+        export_api_base.clone(),
+        share_ref.clone(),
         job.request_timeout,
         job.transfer_timeout,
         retry_policy.clone(),
     )
     .context("failed to build the export-side HTTP client")?;
 
-    // Step 4 — E1: export server version gate.
-    let export_version = export
-        .server_version()
-        .await
-        .context("failed to reach the export instance's GET /server/version")?;
+    // Step 4 — E1: export server version gate. A share link whose server has no Immich API
+    // behind it may be served by immich-public-proxy instead, so that is tried next.
+    let export_version = match export.server_version().await {
+        Ok(version) => version,
+        Err(immich_err) => {
+            let proxy = ProxyClient::new(
+                &export_api_base,
+                share_ref,
+                job.export_album_password.clone(),
+                job.request_timeout,
+                job.transfer_timeout,
+                retry_policy.clone(),
+            )?;
+            return match proxy.list_assets().await {
+                Ok(assets) => {
+                    run_proxy_startup(
+                        job,
+                        proxy,
+                        assets.len(),
+                        cache,
+                        transfers,
+                        transfer_concurrency,
+                        tmp_dir,
+                        retry_policy,
+                    )
+                    .await
+                }
+                Err(proxy_err) if proxy_err.is_definitely_proxy() => {
+                    Err(anyhow::Error::new(proxy_err)
+                        .context("export_album_url is served by immich-public-proxy"))
+                }
+                Err(proxy_err) => Err(anyhow::Error::new(immich_err).context(format!(
+                    "failed to reach the export instance's GET /server/version, and \
+                     export_album_url does not look like an immich-public-proxy share either \
+                     ({})",
+                    crate::format_error_chain_dyn(&proxy_err)
+                ))),
+            };
+        }
+    };
     info!("export server version {export_version}");
     check_export_version(export_version)?;
 
@@ -417,7 +465,59 @@ pub async fn run_startup(
         .context("failed to fetch the shared link's own metadata (GET /shared-links/me)")?;
     let album_info = assert_shared_link(&link, Utc::now())?;
 
-    // Import client, built now so steps 7-9 can use it.
+    let ImportSide {
+        import,
+        import_version,
+        target_album,
+        tag_ids,
+    } = connect_import(job, &retry_policy).await?;
+
+    // Step 10 — summary.
+    let summary = StartupSummary {
+        export_version: Some(export_version),
+        import_version,
+        share_link_id: Some(link.id),
+        share_link_type: shared_link_type_str(link.r#type),
+        share_link_expires_at: link.expires_at,
+        source_album_name: Some(album_info.album_name),
+        source_asset_count: album_info.asset_count,
+        target_album_name: target_album.album_name,
+        target_album_id: target_album.id,
+        interval: job.interval,
+        concurrency: transfer_concurrency,
+        tags: job.tags.clone(),
+    };
+    summary.log();
+
+    let sync = SyncContext::new(
+        export,
+        import,
+        album_info.album_id,
+        target_album.id,
+        export_instance,
+        transfer_concurrency,
+        job.transfer_timeout,
+        retry_policy,
+        cache,
+        transfers,
+        tmp_dir,
+        tag_ids,
+    );
+
+    Ok(StartupOutcome { sync, summary })
+}
+
+/// The import side of a job, as [`connect_import`] leaves it.
+struct ImportSide {
+    import: ImportClient,
+    import_version: Version,
+    target_album: dto::AlbumResponseDto,
+    tag_ids: Vec<Uuid>,
+}
+
+/// §5 steps 7-9b, shared by both export backends: build the import client, gate its
+/// version, check the API key's permissions, resolve the target album and the tags.
+async fn connect_import(job: &Job, retry_policy: &RetryPolicy) -> anyhow::Result<ImportSide> {
     let import = ImportClient::new(
         job.import_api_base()?,
         &job.import_api_key,
@@ -454,15 +554,55 @@ pub async fn run_startup(
     // something on the import side that every sync run will need the id of".
     let tag_ids = resolve_tags(&import, &job.tags).await?;
 
-    // Step 10 — summary.
-    let summary = StartupSummary {
-        export_version,
+    Ok(ImportSide {
+        import,
         import_version,
-        share_link_id: link.id,
-        share_link_type: shared_link_type_str(link.r#type),
-        share_link_expires_at: link.expires_at,
-        source_album_name: album_info.album_name,
-        source_asset_count: album_info.asset_count,
+        target_album,
+        tag_ids,
+    })
+}
+
+/// The rest of [`run_startup`] once `export_album_url` turned out to be served by
+/// immich-public-proxy (whose gallery page, listing `asset_count` assets, was just read):
+/// there is no version, link metadata or album id to check on that side, so only the
+/// import side's steps remain.
+#[allow(clippy::too_many_arguments)]
+async fn run_proxy_startup(
+    job: &Job,
+    proxy: ProxyClient,
+    asset_count: usize,
+    cache: Arc<ContentHashCache>,
+    transfers: Arc<Semaphore>,
+    transfer_concurrency: u32,
+    tmp_dir: Option<std::path::PathBuf>,
+    retry_policy: RetryPolicy,
+) -> anyhow::Result<StartupOutcome> {
+    info!(
+        "export_album_url is served by immich-public-proxy; its assets carry no checksums, so \
+         each is downloaded once to learn it"
+    );
+    if !cache.is_enabled() {
+        warn!(
+            "CACHE_DIR is not set: without the content-hash cache, every run downloads the \
+             whole immich-public-proxy album again"
+        );
+    }
+
+    let ImportSide {
+        import,
+        import_version,
+        target_album,
+        tag_ids,
+    } = connect_import(job, &retry_policy).await?;
+
+    let summary = StartupSummary {
+        export_version: None,
+        import_version,
+        share_link_id: None,
+        share_link_type: "immich-public-proxy",
+        share_link_expires_at: None,
+        source_album_name: None,
+        source_asset_count: u64::try_from(asset_count).unwrap_or(u64::MAX),
         target_album_name: target_album.album_name,
         target_album_id: target_album.id,
         interval: job.interval,
@@ -471,10 +611,10 @@ pub async fn run_startup(
     };
     summary.log();
 
-    let sync = SyncContext::new(
-        export,
+    let export_instance = proxy.instance();
+    let sync = SyncContext::from_source(
+        ExportSource::Proxy(proxy),
         import,
-        album_info.album_id,
         target_album.id,
         export_instance,
         transfer_concurrency,
@@ -960,9 +1100,12 @@ mod tests {
         .await
         .expect("startup should succeed");
 
-        assert_eq!(outcome.summary.export_version, version(3, 1, 0));
+        assert_eq!(outcome.summary.export_version, Some(version(3, 1, 0)));
         assert_eq!(outcome.summary.import_version, version(3, 1, 0));
-        assert_eq!(outcome.summary.source_album_name, "Holiday 2026");
+        assert_eq!(
+            outcome.summary.source_album_name.as_deref(),
+            Some("Holiday 2026")
+        );
         assert_eq!(outcome.summary.source_asset_count, 5);
         assert_eq!(outcome.summary.target_album_name, "My Family Photos");
         assert_eq!(outcome.summary.target_album_id.to_string(), target_album_id);

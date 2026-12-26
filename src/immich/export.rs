@@ -73,6 +73,13 @@ pub struct SourceAsset {
     /// describe the bytes a download will produce; see `sync.rs` for how such assets are
     /// deduplicated instead.
     pub is_edited: bool,
+    /// `true` when `checksum` is not a hash of anything at all, just a stable identifier
+    /// standing in for one: an asset listed through immich-public-proxy (see
+    /// [`crate::immich::proxy`]), which exposes no checksums. Such an asset is handled
+    /// exactly like a path-hashed one — downloaded once to learn its real content hash,
+    /// which the content-hash cache then remembers under this identifier. Always `false`
+    /// for an asset listed through the Immich API.
+    pub opaque_checksum: bool,
 }
 
 impl fmt::Display for SourceAsset {
@@ -122,11 +129,21 @@ impl TryFrom<dto::AssetResponseDto> for SourceAsset {
             duration: asset.duration,
             original_path: asset.original_path,
             is_edited: asset.is_edited.unwrap_or(false),
+            opaque_checksum: false,
         })
     }
 }
 
 impl SourceAsset {
+    /// Whether `checksum` says nothing about the bytes a download will produce, so the
+    /// real content hash has to be learned by downloading once (and is then remembered in
+    /// the content-hash cache): a path-hashed external-library asset
+    /// ([`Self::checksum_is_path_hash`]) or an asset listed through immich-public-proxy
+    /// ([`Self::opaque_checksum`]).
+    pub fn content_hash_unknown(&self) -> bool {
+        self.opaque_checksum || self.checksum_is_path_hash()
+    }
+
     /// Whether `self.checksum` is one of Immich's **path hashes** rather than a content
     /// hash of the file's bytes.
     ///
@@ -158,6 +175,9 @@ impl SourceAsset {
     /// has no meaningful "path" of its own to hash. Keying off `libraryId` would
     /// misclassify that asset as path-hashed and wrongly discard its checksum.
     pub fn checksum_is_path_hash(&self) -> bool {
+        if self.opaque_checksum {
+            return false;
+        }
         let Some(path) = &self.original_path else {
             return false;
         };
@@ -176,6 +196,11 @@ impl SourceAsset {
 pub struct DownloadOutcome {
     pub bytes_written: u64,
     pub checksum_sha1_base64: String,
+    /// The filename the server named the download with (`Content-Disposition`), when that
+    /// is a better name to upload under than the listed one. Only ever set for an
+    /// immich-public-proxy download, whose listing carries no real filenames; the Immich API
+    /// listing already has the original filename, so this stays `None` there.
+    pub filename: Option<String>,
 }
 
 /// Everything that can go wrong on the export side, beyond a plain [`ApiError`]. Kept
@@ -244,6 +269,96 @@ pub enum ExportError {
          aborting rather than looping forever"
     )]
     TooManyPages { album_id: Uuid },
+
+    // ---- immich-public-proxy (`crate::immich::proxy`) ----------------------------------
+    /// The proxy showed its password page and no `export_album_password` is configured.
+    #[error(
+        "the share link is password-protected (immich-public-proxy showed its password \
+         page); set export_album_password"
+    )]
+    ProxyPasswordRequired,
+
+    /// The proxy answered `401` to the configured password.
+    #[error("immich-public-proxy rejected export_album_password (401 Unauthorized)")]
+    ProxyWrongPassword,
+
+    /// The share page answered with an image or video instead of a gallery. The proxy does
+    /// that for a share holding exactly one photo (or video, if so configured): it serves
+    /// the file itself, a preview rather than the original, with nothing to list.
+    #[error(
+        "immich-public-proxy served the share as a single {content_type} rather than a \
+         gallery page, which it does while a share holds exactly one item; nothing can be \
+         listed until the album holds at least two (or the proxy's operator sets \
+         ipp.gallery.singleImage / ipp.gallery.singleVideo to true)"
+    )]
+    ProxySingleAsset { content_type: String },
+
+    /// The share page answered with a client error: the link is invalid or expired, or
+    /// (for a `/s/<slug>` link) the proxy has slug links turned off.
+    #[error(
+        "the share page answered {status}: the share link is invalid or expired, or the \
+         proxy has slug links (/s/…) turned off"
+    )]
+    ProxyShareUnavailable { status: StatusCode },
+
+    /// The share page answered `2xx` but is not one of immich-public-proxy's gallery or
+    /// password pages.
+    #[error("the share page ({status}, {content_type}) is not an immich-public-proxy gallery page")]
+    ProxyNotAGallery {
+        status: StatusCode,
+        content_type: String,
+    },
+
+    /// The gallery page's embedded data could not be read.
+    #[error("could not read the gallery data embedded in immich-public-proxy's share page")]
+    ProxyBadGalleryData {
+        #[source]
+        source: serde_json::Error,
+    },
+
+    /// None of the gallery's asset URLs carried the share key, which every download needs.
+    #[error(
+        "could not find the share key in immich-public-proxy's gallery page; is this an \
+         unsupported proxy version?"
+    )]
+    ProxyMissingKey,
+
+    /// The proxy redirected a download to the share page: its password unlock (which it
+    /// keeps for an hour) has run out. Retryable — the retry unlocks again first.
+    #[error("immich-public-proxy asked for the share password again while downloading {asset_id}")]
+    ProxyUnlockExpired { asset_id: Uuid },
+
+    /// The proxy refused to serve an asset's original. It answers every such failure with
+    /// the same status, but the usual cause is the Immich share not allowing downloads.
+    #[error(
+        "immich-public-proxy refused to serve the original of asset {asset_id} ({status}). \
+         This most likely means the share link does not have \"Allow public user to \
+         download\" enabled in Immich."
+    )]
+    ProxyDownloadRefused { asset_id: Uuid, status: StatusCode },
+
+    /// A download answered with an HTML page rather than a file.
+    #[error(
+        "immich-public-proxy answered the download of asset {asset_id} with an HTML page \
+         instead of the file"
+    )]
+    ProxyHtmlInsteadOfFile { asset_id: Uuid },
+}
+
+impl ExportError {
+    /// Whether this error could only have come from an immich-public-proxy page: startup's
+    /// backend detection (`startup::run_startup`) reports such an error as is, where any
+    /// other one just means "this is not a proxy either".
+    pub fn is_definitely_proxy(&self) -> bool {
+        matches!(
+            self,
+            ExportError::ProxyPasswordRequired
+                | ExportError::ProxyWrongPassword
+                | ExportError::ProxySingleAsset { .. }
+                | ExportError::ProxyBadGalleryData { .. }
+                | ExportError::ProxyMissingKey
+        )
+    }
 }
 
 /// Lets [`ExportError`] be driven through [`crate::retry::retry`] directly. Added for
@@ -258,7 +373,11 @@ pub enum ExportError {
 /// differently on an identical retry).
 impl Retryable for ExportError {
     fn is_retryable(&self) -> bool {
-        matches!(self, ExportError::Api(err) if err.is_retryable())
+        match self {
+            ExportError::Api(err) => err.is_retryable(),
+            ExportError::ProxyUnlockExpired { .. } => true,
+            _ => false,
+        }
     }
 
     fn retry_after(&self) -> Option<std::time::Duration> {
@@ -552,32 +671,90 @@ impl ExportClient {
             });
         }
 
-        let mut hasher = Sha1::new();
-        let mut bytes_written: u64 = 0;
-        let mut stream = response.bytes_stream();
-        while let Some(chunk) = stream.next().await {
-            let chunk = chunk.map_err(|source| ApiError::Transport {
-                method: Method::GET,
-                url: immich::redact_url(&url),
-                source: source.without_url(),
-            })?;
-            hasher.update(&chunk);
-            writer
-                .write_all(&chunk)
-                .await
-                .map_err(|source| ExportError::Io { asset_id, source })?;
-            bytes_written =
-                bytes_written.saturating_add(u64::try_from(chunk.len()).unwrap_or(u64::MAX));
-        }
+        stream_and_hash(response, &url, asset_id, writer).await
+    }
+}
+
+/// Streams `response`'s body into `writer` while feeding a SHA-1 hasher the same chunks —
+/// the shared tail of [`ExportClient::download_original`] and the immich-public-proxy
+/// download (`crate::immich::proxy`). `url` is only used for error messages, redacted.
+pub(crate) async fn stream_and_hash(
+    response: reqwest::Response,
+    url: &Url,
+    asset_id: Uuid,
+    writer: &mut (impl AsyncWrite + Unpin),
+) -> Result<DownloadOutcome, ExportError> {
+    let mut hasher = Sha1::new();
+    let mut bytes_written: u64 = 0;
+    let mut stream = response.bytes_stream();
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk.map_err(|source| ApiError::Transport {
+            method: Method::GET,
+            url: immich::redact_url(url),
+            source: source.without_url(),
+        })?;
+        hasher.update(&chunk);
         writer
-            .flush()
+            .write_all(&chunk)
             .await
             .map_err(|source| ExportError::Io { asset_id, source })?;
+        bytes_written =
+            bytes_written.saturating_add(u64::try_from(chunk.len()).unwrap_or(u64::MAX));
+    }
+    writer
+        .flush()
+        .await
+        .map_err(|source| ExportError::Io { asset_id, source })?;
 
-        Ok(DownloadOutcome {
-            bytes_written,
-            checksum_sha1_base64: BASE64.encode(hasher.finalize()),
-        })
+    Ok(DownloadOutcome {
+        bytes_written,
+        checksum_sha1_base64: BASE64.encode(hasher.finalize()),
+        filename: None,
+    })
+}
+
+/// Where a job's assets come from: the export instance's own API, reached with the share
+/// link's key, or an immich-public-proxy in front of it. `startup::run_startup` picks one
+/// by probing; everything after that (`sync.rs`) only lists and downloads through this.
+pub enum ExportSource {
+    /// The export instance's API (`<origin><base>/api`), and the shared album's id.
+    Immich {
+        client: ExportClient,
+        album_id: Uuid,
+    },
+    /// An immich-public-proxy serving the share.
+    Proxy(crate::immich::proxy::ProxyClient),
+}
+
+impl ExportSource {
+    /// Every asset in the shared album (see [`ExportClient::list_album_assets`] and
+    /// [`crate::immich::proxy::ProxyClient::list_assets`]).
+    pub async fn list_assets(&self) -> Result<Vec<SourceAsset>, ExportError> {
+        match self {
+            ExportSource::Immich { client, album_id } => client.list_album_assets(*album_id).await,
+            ExportSource::Proxy(proxy) => proxy.list_assets().await,
+        }
+    }
+
+    /// Streams `asset`'s original into `writer`, hashing it on the way. Not retried
+    /// internally — see [`ExportClient::download_original`].
+    pub async fn download(
+        &self,
+        asset: &SourceAsset,
+        writer: &mut (impl AsyncWrite + Unpin),
+    ) -> Result<DownloadOutcome, ExportError> {
+        match self {
+            ExportSource::Immich { client, .. } => client.download_original(asset.id, writer).await,
+            ExportSource::Proxy(proxy) => proxy.download(asset.id, writer).await,
+        }
+    }
+
+    /// What the "sync run starting" log line says about the source.
+    pub fn describe(&self) -> String {
+        match self {
+            ExportSource::Immich { album_id, .. } => format!("export_album_id={album_id}"),
+            ExportSource::Proxy(_) => "export=immich-public-proxy".to_owned(),
+        }
     }
 }
 
@@ -1006,6 +1183,7 @@ mod tests {
             duration: None,
             original_path: original_path.map(ToOwned::to_owned),
             is_edited: false,
+            opaque_checksum: false,
         }
     }
 

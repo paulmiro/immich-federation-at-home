@@ -1397,3 +1397,326 @@ async fn transfer_concurrency_caps_in_flight_downloads_process_wide_not_per_job(
         "all four assets (two per job) must still have transferred, just never concurrently"
     );
 }
+
+// -----------------------------------------------------------------------------------------
+// immich-public-proxy: a share served through IPP rather than the export instance's API.
+//
+// `ProxyOnly` mimics the handful of IPP routes `src/immich/proxy.rs` uses — the gallery
+// page with its `ipp-init` JSON block, the password page and unlock form, and the
+// `/share/photo/<key>/<id>/original` download — and nothing else: `GET /api/server/version`
+// falls through to a 404, as on a real proxy, which is what makes startup try IPP at all.
+// -----------------------------------------------------------------------------------------
+
+const PROXY_KEY: &str = "proxykey123";
+const PROXY_SLUG: &str = "holiday-slug";
+const PROXY_SESSION: &str = "session=unlocked";
+
+struct ProxyState {
+    assets: Vec<AssetFixture>,
+    password: Option<String>,
+    downloads: u32,
+    unlocks: u32,
+}
+
+struct ProxyOnly {
+    root: Url,
+    state: Arc<Mutex<ProxyState>>,
+    _handle: JoinHandle<()>,
+}
+
+impl ProxyOnly {
+    async fn spawn(assets: Vec<AssetFixture>, password: Option<&str>) -> Self {
+        let state = Arc::new(Mutex::new(ProxyState {
+            assets,
+            password: password.map(ToOwned::to_owned),
+            downloads: 0,
+            unlocks: 0,
+        }));
+        let app = Router::new()
+            .route("/share/unlock", post(proxy_unlock))
+            .route("/share/{key}", get(proxy_share_page))
+            .route("/s/{slug}", get(proxy_share_page))
+            .route("/share/photo/{key}/{id}/{size}", get(proxy_photo))
+            .with_state(state.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        Self {
+            root: Url::parse(&format!("http://{addr}/")).unwrap(),
+            state,
+            _handle: handle,
+        }
+    }
+
+    fn downloads(&self) -> u32 {
+        self.state.lock().unwrap().downloads
+    }
+
+    fn unlocks(&self) -> u32 {
+        self.state.lock().unwrap().unlocks
+    }
+
+    fn job(&self, share_path: &str, password: Option<&str>, import: &MockServer) -> Job {
+        Job {
+            name: "proxy".to_owned(),
+            export_album_url: format!("{}{share_path}", self.root),
+            export_album_password: password.map(secret),
+            import_server_url: import
+                .import_base
+                .as_str()
+                .trim_end_matches("/api")
+                .to_owned(),
+            import_api_key: secret("test-api-key"),
+            import_album: IMPORT_ALBUM_ID.to_string(),
+            interval: Duration::from_secs(3600),
+            request_timeout: Duration::from_secs(5),
+            transfer_timeout: Duration::from_secs(5),
+            tags: Vec::new(),
+        }
+    }
+}
+
+fn proxy_unlocked(state: &ProxyState, headers: &HeaderMap) -> bool {
+    state.password.is_none()
+        || headers
+            .get_all(header::COOKIE)
+            .iter()
+            .filter_map(|v| v.to_str().ok())
+            .any(|v| v.split(';').any(|c| c.trim() == PROXY_SESSION))
+}
+
+async fn proxy_unlock(
+    State(state): State<Arc<Mutex<ProxyState>>>,
+    Json(body): Json<serde_json::Value>,
+) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    let mut state = state.lock().unwrap();
+    state.unlocks += 1;
+    if state.password.as_deref() == body["password"].as_str() {
+        (
+            [(header::SET_COOKIE, format!("{PROXY_SESSION}; path=/"))],
+            "",
+        )
+            .into_response()
+    } else {
+        StatusCode::UNAUTHORIZED.into_response()
+    }
+}
+
+async fn proxy_share_page(
+    State(state): State<Arc<Mutex<ProxyState>>>,
+    Path(key): Path<String>,
+    headers: HeaderMap,
+) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    if key != PROXY_KEY && key != PROXY_SLUG {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    let state = state.lock().unwrap();
+    let html = if proxy_unlocked(&state, &headers) {
+        let items: Vec<serde_json::Value> = state
+            .assets
+            .iter()
+            .enumerate()
+            .map(|(i, f)| {
+                json!({
+                    "id": f.id.to_string(),
+                    "type": "IMAGE",
+                    "previewUrl": format!("/share/photo/{PROXY_KEY}/{}/preview", f.id),
+                    "thumbnailUrl": format!("/share/photo/{PROXY_KEY}/{}/thumbnail", f.id),
+                    "downloadUrl": format!("/share/photo/{PROXY_KEY}/{}/original", f.id),
+                    "downloadFilename": format!("a3f9c2e1_{:03}.jpg", i + 1),
+                    "fileCreatedAt": "2024-12-11T07:41:54",
+                    "needsDetail": true
+                })
+            })
+            .collect();
+        let data = json!({ "items": items, "metaBase": format!("/share/meta/{PROXY_KEY}") })
+            .to_string()
+            .replace('<', "\\u003c");
+        format!(
+            "<!doctype html><html><body><h1>Holiday</h1>\
+             <script type=\"application/json\" id=\"ipp-init\">{data}</script>\
+             <script type=\"module\" src=\"/share/static/x/js/client/init.js\"></script>\
+             </body></html>"
+        )
+    } else {
+        "<html><body><form id=\"unlock\" method=\"post\"><input type=\"password\" \
+         name=\"password\"/></form></body></html>"
+            .to_owned()
+    };
+    ([(header::CONTENT_TYPE, "text/html; charset=utf-8")], html).into_response()
+}
+
+async fn proxy_photo(
+    State(state): State<Arc<Mutex<ProxyState>>>,
+    Path((key, id, size)): Path<(String, String, String)>,
+    headers: HeaderMap,
+) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    let mut state = state.lock().unwrap();
+    if key != PROXY_KEY || size != "original" {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    if !proxy_unlocked(&state, &headers) {
+        return (
+            StatusCode::FOUND,
+            [(header::LOCATION, format!("/share/{PROXY_KEY}"))],
+        )
+            .into_response();
+    }
+    state.downloads += 1;
+    let Some(asset) = state.assets.iter().find(|a| a.id.to_string() == id) else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    (
+        [
+            (header::CONTENT_TYPE, "image/jpeg".to_owned()),
+            (
+                header::CONTENT_DISPOSITION,
+                format!("attachment; filename*=UTF-8''{}", asset.filename),
+            ),
+        ],
+        asset.bytes.clone(),
+    )
+        .into_response()
+}
+
+#[tokio::test]
+async fn proxy_share_is_detected_synced_and_cached() {
+    let proxy = ProxyOnly::spawn(
+        vec![
+            fixture(1, "one.jpg", b"first photo"),
+            fixture(2, "two.jpg", b"second photo"),
+        ],
+        None,
+    )
+    .await;
+    let import = MockServer::spawn(vec![]).await;
+    let cache_dir = tempfile::tempdir().unwrap();
+    let cache = Arc::new(ContentHashCache::open(cache_dir.path()).unwrap());
+
+    let job = proxy.job(&format!("share/{PROXY_KEY}"), None, &import);
+    let outcome = run_startup(&job, cache.clone(), Arc::new(Semaphore::new(4)), 4, None)
+        .await
+        .expect("startup should detect the proxy");
+    assert_eq!(outcome.summary.share_link_type, "immich-public-proxy");
+    assert_eq!(outcome.summary.export_version, None);
+    assert_eq!(outcome.summary.source_asset_count, 2);
+
+    let first = outcome.sync.run_once().await.unwrap();
+    assert_eq!(first.source, 2);
+    assert_eq!(first.transferred, 2);
+    assert_eq!(first.added_to_album, 2);
+    assert_eq!(proxy.downloads(), 2);
+    assert_eq!(import.album_member_count(), 2);
+    // The import side holds the real bytes, deduplicated by their real content hash.
+    let uploaded: HashSet<String> = import
+        .state
+        .lock()
+        .unwrap()
+        .by_checksum
+        .keys()
+        .cloned()
+        .collect();
+    assert!(uploaded.contains(&sha1_base64(b"first photo")));
+
+    // Second run: the cache knows both content hashes, so nothing is downloaded again.
+    let second = outcome.sync.run_once().await.unwrap();
+    assert_eq!(second.cache_hits, 2);
+    assert_eq!(second.already_present, 2);
+    assert_eq!(second.transferred, 0);
+    assert_eq!(
+        proxy.downloads(),
+        2,
+        "cached assets must not be downloaded again"
+    );
+    assert_eq!(import.upload_attempts(), 2);
+}
+
+#[tokio::test]
+async fn proxy_password_protected_slug_share() {
+    let proxy = ProxyOnly::spawn(
+        vec![fixture(1, "one.jpg", b"secret photo")],
+        Some("hunter2"),
+    )
+    .await;
+    let import = MockServer::spawn(vec![]).await;
+
+    let job = proxy.job(&format!("s/{PROXY_SLUG}"), Some("hunter2"), &import);
+    let outcome = run_startup(
+        &job,
+        Arc::new(ContentHashCache::disabled()),
+        Arc::new(Semaphore::new(4)),
+        4,
+        None,
+    )
+    .await
+    .expect("startup should unlock the proxy share");
+    assert_eq!(proxy.unlocks(), 1);
+
+    let summary = outcome.sync.run_once().await.unwrap();
+    assert_eq!(summary.transferred, 1);
+    assert_eq!(proxy.downloads(), 1);
+}
+
+#[tokio::test]
+async fn proxy_share_without_password_is_reported_as_such() {
+    let proxy = ProxyOnly::spawn(vec![fixture(1, "one.jpg", b"x")], Some("hunter2")).await;
+    let import = MockServer::spawn(vec![]).await;
+
+    let job = proxy.job(&format!("share/{PROXY_KEY}"), None, &import);
+    let err = run_startup(
+        &job,
+        Arc::new(ContentHashCache::disabled()),
+        Arc::new(Semaphore::new(4)),
+        4,
+        None,
+    )
+    .await
+    .err()
+    .expect("a protected share without a password must fail startup");
+    assert!(matches!(
+        err.downcast_ref::<ExportError>(),
+        Some(ExportError::ProxyPasswordRequired)
+    ));
+
+    let job = proxy.job(&format!("share/{PROXY_KEY}"), Some("wrong"), &import);
+    let err = run_startup(
+        &job,
+        Arc::new(ContentHashCache::disabled()),
+        Arc::new(Semaphore::new(4)),
+        4,
+        None,
+    )
+    .await
+    .err()
+    .expect("a wrong password must fail startup");
+    assert!(matches!(
+        err.downcast_ref::<ExportError>(),
+        Some(ExportError::ProxyWrongPassword)
+    ));
+}
+
+#[tokio::test]
+async fn neither_immich_nor_proxy_reports_the_immich_error() {
+    let proxy = ProxyOnly::spawn(vec![], None).await;
+    let import = MockServer::spawn(vec![]).await;
+
+    // An unknown key: the proxy 404s the share page, so this is not recognisably a proxy.
+    let job = proxy.job("share/unknown", None, &import);
+    let err = run_startup(
+        &job,
+        Arc::new(ContentHashCache::disabled()),
+        Arc::new(Semaphore::new(4)),
+        4,
+        None,
+    )
+    .await
+    .err()
+    .expect("startup must fail");
+    let message = format!("{err:#}");
+    assert!(message.contains("/server/version"), "{message}");
+}
