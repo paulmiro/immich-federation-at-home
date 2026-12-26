@@ -1,0 +1,48 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  test:
+    name: fmt, clippy, tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo fmt --check
+      - run: cargo clippy --all-targets
+      - run: cargo test
+
+  e2e:
+    name: end-to-end (real Immich + immich-public-proxy)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      # Build while nothing else is running, so the stacks' startup isn't slowed by it.
+      - run: cargo test --test e2e --no-run
+      - name: Start the Immich stacks and the proxy
+        run: docker compose -f tests/e2e/compose.yaml up -d --wait
+      - run: cargo test --test e2e -- --ignored --nocapture
+      - name: Container logs
+        if: failure()
+        run: docker compose -f tests/e2e/compose.yaml logs --no-color
+      - name: Tear down
+        if: always()
+        run: docker compose -f tests/e2e/compose.yaml down -v

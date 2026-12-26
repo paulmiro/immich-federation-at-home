@@ -19,6 +19,8 @@
 #   immich UI/API on http://localhost:2283
 # Import stack (mirrors into it via API key):
 #   immich UI/API on http://localhost:2284
+# immich-public-proxy in front of the export stack (its share pages only, no /api):
+#   on http://localhost:2285
 
 name: immich-federation-e2e
 
@@ -76,6 +78,34 @@ services:
     restart: 'no'
     healthcheck:
       disable: false
+
+  # immich-public-proxy (https://github.com/alangrainger/immich-public-proxy) serving the
+  # export stack's shares, for the e2e test that mirrors an album through it. Settings are
+  # IPP's defaults; the security options match its own published docker-compose.yml.
+  export-proxy:
+    container_name: immich-e2e-export-proxy
+    image: docker.io/alangrainger/immich-public-proxy:4.3.1@sha256:65b6fdf780179b69cd0147dd195974bf6715914ac8518fe5b848293be31026da
+    environment:
+      IMMICH_URL: http://export-server:2283
+      PUBLIC_BASE_URL: http://127.0.0.1:2285
+    ports:
+      - '2285:3000'
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges
+    depends_on:
+      export-server:
+        condition: service_healthy
+    networks:
+      - export-net
+    restart: 'no'
+    healthcheck:
+      test: curl -sf -m 4 http://localhost:3000/share/healthcheck -o /dev/null || exit 1
+      start_period: 10s
+      interval: 5s
+      timeout: 5s
 
   import-server:
     container_name: immich-e2e-import-server

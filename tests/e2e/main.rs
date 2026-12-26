@@ -34,6 +34,10 @@
 //! guesses, they have simply never been hit — a clean `up -d --wait` took about 65 seconds
 //! here, so there is headroom but it has not been probed on a slow or loaded machine.
 //!
+//! A second test, [`mirrors_an_album_through_immich_public_proxy`], runs the same round trip
+//! through the immich-public-proxy container that `compose.yaml` puts in front of the export
+//! stack (host port 2285). Both run in CI (`.github/workflows/ci.yaml`) on every pull request.
+//!
 //! Run for real with:
 //! ```sh
 //! docker compose -f tests/e2e/compose.yaml up -d --wait
@@ -63,6 +67,8 @@ use immich_federation_at_home::startup::run_startup;
 const EXPORT_PORT: u16 = 2283;
 /// Host port the import stack's `immich-server` publishes.
 const IMPORT_PORT: u16 = 2284;
+/// Host port of the immich-public-proxy in front of the export stack.
+const PROXY_PORT: u16 = 2285;
 
 /// How long to wait for each stack's `GET /api/server/ping` to start answering `200` before
 /// giving up. Unverified guess — see this file's top-level doc comment, point 1.
@@ -131,8 +137,10 @@ impl ImmichAdmin {
     }
 
     /// `POST /auth/admin-sign-up` then `POST /auth/login`, leaving `self.token` set. Immich
-    /// only allows this once per fresh instance, which is exactly the "freshly booted
-    /// container" state this test always starts from.
+    /// only allows the sign-up once per instance, and both tests in this file sign up the
+    /// same admin on the same export stack, possibly at the same time — so a failed sign-up
+    /// is tolerated, and the login that follows (which must succeed) is what proves the
+    /// admin exists with this password.
     async fn sign_up_and_log_in(&mut self, email: &str, password: &str, name: &str) {
         let resp = self
             .client
@@ -141,12 +149,13 @@ impl ImmichAdmin {
             .send()
             .await
             .expect("admin-sign-up request failed");
-        assert!(
-            resp.status().is_success(),
-            "admin-sign-up failed: {} {}",
-            resp.status(),
-            resp.text().await.unwrap_or_default()
-        );
+        if !resp.status().is_success() {
+            eprintln!(
+                "admin-sign-up on {} answered {} (the admin already exists?); logging in",
+                self.api_base,
+                resp.status()
+            );
+        }
 
         let resp = self
             .client
@@ -255,6 +264,17 @@ impl ImmichAdmin {
         album_id: Uuid,
         password: &str,
     ) -> String {
+        self.create_album_share_link(album_id, password, None).await
+    }
+
+    /// [`Self::create_password_protected_album_share_link`], optionally with a `slug` too
+    /// (the `/s/<slug>` form of the link). Still returns the key.
+    async fn create_album_share_link(
+        &self,
+        album_id: Uuid,
+        password: &str,
+        slug: Option<&str>,
+    ) -> String {
         let resp = self
             .authed(self.client.post(self.url("shared-links")))
             .json(&json!({
@@ -263,6 +283,7 @@ impl ImmichAdmin {
                 "allowDownload": true,
                 "showMetadata": true,
                 "password": password,
+                "slug": slug,
             }))
             .send()
             .await
@@ -310,6 +331,31 @@ impl ImmichAdmin {
             .as_str()
             .expect("create-api-key response had no secret")
             .to_owned()
+    }
+
+    /// Polls `GET /assets/{id}` until every one of `ids` has a `thumbhash`. Immich generates
+    /// thumbnails in a background job after upload, and immich-public-proxy hides every
+    /// asset that has none yet, so its gallery would list fewer assets than were uploaded.
+    async fn wait_for_thumbnails(&self, ids: &[Uuid]) {
+        let deadline = tokio::time::Instant::now() + READY_TIMEOUT;
+        for id in ids {
+            loop {
+                let resp = self
+                    .authed(self.client.get(self.url(&format!("assets/{id}"))))
+                    .send()
+                    .await
+                    .expect("get-asset request failed");
+                let body: Value = resp.json().await.expect("get-asset response was not JSON");
+                if body["thumbhash"].as_str().is_some_and(|t| !t.is_empty()) {
+                    break;
+                }
+                assert!(
+                    tokio::time::Instant::now() < deadline,
+                    "asset {id} got no thumbnail within {READY_TIMEOUT:?}"
+                );
+                tokio::time::sleep(READY_POLL_INTERVAL).await;
+            }
+        }
     }
 
     /// `POST /search/metadata` with `albumIds: [album_id]`, single page (fixture counts here
@@ -541,4 +587,163 @@ async fn mirrors_an_album_end_to_end() {
         fixtures.len(),
         "the second run must not change the target album's membership"
     );
+}
+
+/// Copies of the fixtures with `tag` appended after each JPEG's end-of-image marker: still
+/// the same, valid images, but with checksums of their own. The test below uploads these
+/// rather than the fixtures themselves, so it shares no asset with
+/// [`mirrors_an_album_end_to_end`] — on either instance — whichever order the two run in,
+/// nor (with a fresh `tag`) with an earlier run of itself.
+fn distinct_fixture_copies(dir: &Path, tag: &str) -> Vec<PathBuf> {
+    fixture_paths()
+        .iter()
+        .map(|path| {
+            let mut bytes = std::fs::read(path).expect("failed to read fixture");
+            bytes.extend_from_slice(tag.as_bytes());
+            let name = format!("proxy-{}", path.file_name().unwrap().to_string_lossy());
+            let copy = dir.join(name);
+            std::fs::write(&copy, bytes).expect("failed to write fixture copy");
+            copy
+        })
+        .collect()
+}
+
+/// The same round trip as [`mirrors_an_album_end_to_end`], but with the export album's share
+/// served through the immich-public-proxy container in `tests/e2e/compose.yaml`, by its
+/// `/s/<slug>` link and with a password. Exercises what only a real proxy can: detection
+/// (`<origin>/api` is not an Immich API there), reading the real gallery page, unlocking via
+/// IPP's own session cookie, learning the share key behind the slug, and downloading the
+/// originals through it. The second run checks the content-hash cache, which is what keeps a
+/// proxy share from being downloaded in full on every run.
+///
+/// Same requirements as the test above: `docker compose -f tests/e2e/compose.yaml up -d
+/// --wait` first. Unlike it, this test can run again against the same stacks: every run
+/// uploads freshly tagged fixture bytes and creates its own album, link, API key and target
+/// album.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires `docker compose -f tests/e2e/compose.yaml up -d --wait`"]
+#[allow(clippy::too_many_lines)]
+async fn mirrors_an_album_through_immich_public_proxy() {
+    // Unique per run: the fixture copies' extra bytes, and the link's slug.
+    let run_id = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let fixture_dir = tempfile::tempdir().unwrap();
+    let fixtures = distinct_fixture_copies(fixture_dir.path(), &format!("ipp-e2e-{run_id}"));
+
+    let mut export = ImmichAdmin::new(EXPORT_PORT);
+    let mut import = ImmichAdmin::new(IMPORT_PORT);
+    export.wait_for_ready().await;
+    import.wait_for_ready().await;
+    export
+        .sign_up_and_log_in(
+            "export-admin@example.invalid",
+            "export-admin-password",
+            "Export Admin",
+        )
+        .await;
+    import
+        .sign_up_and_log_in(
+            "import-admin@example.invalid",
+            "import-admin-password",
+            "Import Admin",
+        )
+        .await;
+
+    // Export side: the album, its password-protected link with a slug, and thumbnails
+    // (without which the proxy hides an asset).
+    let mut uploaded = Vec::new();
+    for path in &fixtures {
+        uploaded.push(export.upload_asset(path).await);
+    }
+    let export_album_id = export.create_album("e2e proxy source album").await;
+    export.add_assets_to_album(export_album_id, &uploaded).await;
+    let slug = format!("e2e-proxy-{run_id}");
+    export
+        .create_album_share_link(export_album_id, SHARE_PASSWORD, Some(&slug))
+        .await;
+    export.wait_for_thumbnails(&uploaded).await;
+
+    // Import side.
+    let import_api_key = import.create_scoped_api_key("e2e proxy sync key").await;
+    let import_album_id = import.create_album("e2e proxy target album").await;
+
+    let matches = Cli::command()
+        .try_get_matches_from([
+            "immich-federation-at-home",
+            "--export-album-url",
+            &format!("http://127.0.0.1:{PROXY_PORT}/s/{slug}"),
+            "--export-album-password",
+            SHARE_PASSWORD,
+            "--import-server-url",
+            &format!("http://127.0.0.1:{IMPORT_PORT}"),
+            "--import-api-key",
+            &import_api_key,
+            "--import-album",
+            &import_album_id.to_string(),
+            "--once",
+        ])
+        .expect("argv should parse");
+    let settings = config::load(&matches, &|_: &str| None, None)
+        .expect("Settings should resolve from well-formed CLI args");
+    let job = &settings.jobs[0];
+
+    let cache_dir = tempfile::tempdir().unwrap();
+    let cache = Arc::new(ContentHashCache::open(cache_dir.path()).unwrap());
+    let outcome = run_startup(
+        job,
+        cache,
+        Arc::new(Semaphore::new(4)),
+        settings.globals.transfer_concurrency,
+        settings.globals.tmp_dir.clone(),
+    )
+    .await
+    .expect("run_startup should detect and unlock the immich-public-proxy share");
+    assert_eq!(outcome.summary.share_link_type, "immich-public-proxy");
+    assert_eq!(outcome.summary.export_version, None);
+    assert_eq!(outcome.summary.source_asset_count, fixtures.len() as u64);
+
+    // First run: everything is downloaded through the proxy and arrives byte-identical.
+    let first_run = outcome
+        .sync
+        .run_once()
+        .await
+        .expect("first run_once should succeed");
+    assert_eq!(first_run.source, fixtures.len());
+    assert_eq!(first_run.transferred, fixtures.len());
+    assert_eq!(first_run.failed, 0);
+    assert_eq!(first_run.skipped, 0);
+    assert_eq!(first_run.added_to_album, fixtures.len());
+
+    let expected_checksums: std::collections::HashSet<String> =
+        fixtures.iter().map(|p| sha1_base64_of_file(p)).collect();
+    let actual = import.list_album_asset_checksums(import_album_id).await;
+    let actual_checksums: std::collections::HashSet<String> = actual
+        .iter()
+        .map(|(checksum, _)| checksum.clone())
+        .collect();
+    assert_eq!(
+        actual.len(),
+        fixtures.len(),
+        "target album must contain exactly the fixtures, no more, no fewer"
+    );
+    assert_eq!(
+        actual_checksums, expected_checksums,
+        "every asset mirrored through the proxy must be byte-identical to its original"
+    );
+
+    // Second run: the cache knows every asset's content hash, so nothing is downloaded —
+    // every asset is a cache hit, found already present, and left alone.
+    let second_run = outcome
+        .sync
+        .run_once()
+        .await
+        .expect("second run_once should succeed");
+    assert_eq!(second_run.source, fixtures.len());
+    assert_eq!(second_run.cache_hits, fixtures.len());
+    assert_eq!(second_run.already_present, fixtures.len());
+    assert_eq!(second_run.transferred, 0, "must not re-transfer anything");
+    assert_eq!(second_run.added_to_album, 0);
+    assert_eq!(second_run.failed, 0);
 }
